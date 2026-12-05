@@ -1,0 +1,17 @@
+target/
+*.dmp
+*.crash.log
+*.log
+logs/
+saves/
+storage/
+settings.xml
+settings.ini
+options.ini
+controls.ini
+bcpack*
+fidelityfx/
+dittosr/
+streamline/
+*.rpf
+cache/
