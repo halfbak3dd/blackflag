@@ -1,21 +1,39 @@
-# Summarize the last N seconds of a victory log: frame rate, frame times,
-# texture queue, and frame generation. Raw evidence only; changes nothing.
+# Summarize the last N seconds of a log: frame rate, frame times,
+# preparing/copies/copy-back, texture queue, and VRAM. Raw evidence only;
+# changes nothing.
+#
+# Supports two log formats, auto-detected:
+#   v3 (Victory):   "X fps, Y ms/frame" and "frame times: median ... p95 ... p99"
+#   larp:           "X fps, Y ms/frame (Z ms preparing: copies A ms B MB; C ms
+#                   on the GPU; D ms copying back E MB), F draws/frame; dropped
+#                   per frame: G without a host pipeline (H being made), I
+#                   indirect executions"
 #
 #   .\scripts\summarize-arm.ps1
-#   .\scripts\summarize-arm.ps1 -LogPath "$env:LOCALAPPDATA\victory\logs\foxhound-....log" -Seconds 60
+#   .\scripts\summarize-arm.ps1 -LogPath "...\play.log" -Seconds 60 -Arm "4K-FSR-balanced"
 param(
     [string]$LogPath = '',
-    [int]$Seconds = 60
+    [int]$Seconds = 60,
+    [string]$Arm = ''
 )
 
 $ErrorActionPreference = 'Stop'
 
 if (-not $LogPath) {
-    $LogPath = (Get-ChildItem "$env:LOCALAPPDATA\victory\logs" -Filter *.log -ErrorAction SilentlyContinue |
-        Sort-Object LastWriteTime -Descending | Select-Object -First 1).FullName
+    $candidates = @(
+        "$env:LOCALAPPDATA\victory\logs",
+        "C:\comp layer projects\larp-amd\Larp\logs"
+    )
+    foreach ($c in $candidates) {
+        if (Test-Path $c) {
+            $f = Get-ChildItem $c -Filter *.log -ErrorAction SilentlyContinue |
+                Sort-Object LastWriteTime -Descending | Select-Object -First 1
+            if ($f) { $LogPath = $f.FullName; break }
+        }
+    }
 }
 if (-not $LogPath -or -not (Test-Path -LiteralPath $LogPath)) {
-    throw 'no victory log'
+    throw 'no log found; pass -LogPath'
 }
 
 function Get-Ts([string]$line) {
@@ -26,7 +44,99 @@ function Get-Ts([string]$line) {
     return $null
 }
 
-$fpsLines = Select-String -Path $LogPath -Pattern '\d+\.\d+ fps, [\d.]+ ms/frame' | Select-Object -Last 800
+# Detect format: larp has "preparing:" in its frame line.
+$sample = Get-Content -LiteralPath $LogPath -TotalCount 200 -ErrorAction SilentlyContinue
+$isLarp = $false
+foreach ($l in $sample) { if ($l -match 'preparing:') { $isLarp = $true; break } }
+
+$raw = Get-Content -LiteralPath $LogPath
+
+# ---- larp format ----
+if ($isLarp) {
+    $frames = foreach ($line in $raw) {
+        $ts = Get-Ts $line
+        $t = $line -replace '\x1b\[[0-9;]*m', ''
+        if (-not $ts) { continue }
+        if ($t -match '([\d.]+)\s+fps,\s+([\d.]+)\s+ms/frame\s+\(([\d.]+)\s+ms preparing:\s+copies\s+([\d.]+)\s+ms\s+([\d.]+)\s+MB;\s+([\d.]+)\s+ms\s+on the GPU;\s+([\d.]+)\s+ms copying back\s+([\d.]+)\s+MB\),\s+([\d.]+)\s+draws/frame') {
+            [pscustomobject]@{
+                ts       = $ts
+                fps      = [double]$Matches[1]
+                ms       = [double]$Matches[2]
+                prep     = [double]$Matches[3]
+                copyMs   = [double]$Matches[4]
+                copyMB   = [double]$Matches[5]
+                gpuMs    = [double]$Matches[6]
+                backMs   = [double]$Matches[7]
+                backMB   = [double]$Matches[8]
+                draws    = [double]$Matches[9]
+            }
+        }
+    }
+    if (-not $frames) { throw 'no larp frame-rate lines in the log' }
+
+    $last = ($frames | Select-Object -Last 1).ts
+    $win = @($frames | Where-Object { $_.ts -ge $last.AddSeconds(-$Seconds) })
+    if (-not $win) { throw "no frame-rate lines in the last $Seconds s" }
+
+    if ($Arm) { "ARM     $Arm" }
+    '{0}: last {1} s ({2} -> {3}, {4} frame lines)  [larp]' -f `
+        (Split-Path $LogPath -Leaf), $Seconds, $win[0].ts.ToString('HH:mm:ss'), $last.ToString('HH:mm:ss'), $win.Count
+    $f = $win.fps | Measure-Object -Average -Minimum -Maximum
+    $m = $win.ms  | Measure-Object -Average -Minimum -Maximum
+    'FPS     avg {0:N1}  min {1:N1}  max {2:N1}' -f $f.Average, $f.Minimum, $f.Maximum
+    'MS      avg {0:N1}  min {1:N1}  max {2:N1}' -f $m.Average, $m.Minimum, $m.Maximum
+    $p = $win.prep   | Measure-Object -Average -Maximum
+    $c = $win.copyMs | Measure-Object -Average -Maximum
+    $g = $win.gpuMs  | Measure-Object -Average -Maximum
+    $b = $win.backMs | Measure-Object -Average -Maximum
+    $cm = $win.copyMB | Measure-Object -Average -Maximum
+    $bm = $win.backMB | Measure-Object -Average -Maximum
+    'PREP    avg {0:N1}  (worst {1:N1})' -f $p.Average, $p.Maximum
+    'COPIES  ms avg {0:N1} (worst {1:N1})  MB avg {2:N1} (worst {3:N1})' -f $c.Average, $c.Maximum, $cm.Average, $cm.Maximum
+    'GPU     avg {0:N1}  (worst {1:N1})' -f $g.Average, $g.Maximum
+    'COPYBACK ms avg {0:N1} (worst {1:N1})  MB avg {2:N1} (worst {3:N1})' -f $b.Average, $b.Maximum, $bm.Average, $bm.Maximum
+    $d = $win.draws | Measure-Object -Average -Minimum -Maximum
+    if ($d.Count) { 'DRAWS   avg {0:N0}  min {1}  max {2}' -f $d.Average, $d.Minimum, $d.Maximum }
+
+    # Percentiles over the window's per-report ms (larp has no per-frame list).
+    $sorted = $win.ms | Sort-Object
+    $n = $sorted.Count
+    if ($n -ge 2) {
+        $p95i = [Math]::Ceiling(0.95 * $n) - 1
+        $p99i = [Math]::Ceiling(0.99 * $n) - 1
+        if ($p95i -lt 0) { $p95i = 0 }
+        if ($p99i -lt 0) { $p99i = 0 }
+        if ($p95i -ge $n) { $p95i = $n - 1 }
+        if ($p99i -ge $n) { $p99i = $n - 1 }
+        'PCTL    p95 {0:N1}  p99 {1:N1}  (n={2})' -f $sorted[$p95i], $sorted[$p99i], $n
+    }
+
+    # Last matching lines for queue/VRAM/neutral/FG/crash.
+    function Last-Line([string]$pattern) {
+        $l = Select-String -Path $LogPath -Pattern $pattern -ErrorAction SilentlyContinue | Select-Object -Last 1
+        if ($l) { ($l.Line -replace '\x1b\[[0-9;]*m', '') } else { '' }
+    }
+    $q = Last-Line 'textures picked by index, the queue:'
+    if ($q) { 'QUEUE   ' + $q }
+    $r = Last-Line 'the texture queue.s room:'
+    if ($r) { 'ROOM    ' + $r }
+    $n = Last-Line 'neutral texture in the place of one not there'
+    if ($n) { 'NEUTRAL ' + $n }
+    $v = Last-Line 'VRAM|vram|card memory'
+    if ($v) { 'VRAM    ' + $v }
+    $fg = Last-Line 'FSR 3 frame generation: \d+ presents'
+    if ($fg) { 'FG      ' + $fg }
+
+    $crash = Select-String -Path $LogPath -Pattern 'first-chance exception|unhandled exception|write 0x[0-9a-fA-F]+: read-only|host GPU failure|device removed' -ErrorAction SilentlyContinue | Select-Object -Last 3
+    if ($crash) {
+        'CRASH'
+        $crash | ForEach-Object { $_.Line -replace '\x1b\[[0-9;]*m', '' }
+    }
+    return
+}
+
+# ---- v3 format ----
+$fpsLines = Select-String -Path $LogPath -Pattern '\d+\.\d+ fps, [\d.]+ ms/frame' -ErrorAction SilentlyContinue | Select-Object -Last 800
 $fps = foreach ($l in $fpsLines) {
     $ts = Get-Ts $l.Line
     $t = $l.Line -replace '\x1b\[[0-9;]*m', ''
@@ -45,19 +155,19 @@ $last = ($fps | Select-Object -Last 1).ts
 $win = @($fps | Where-Object { $_.ts -ge $last.AddSeconds(-$Seconds) })
 if (-not $win) { throw "no frame-rate lines in the last $Seconds s" }
 
-$s = $win.fps | Measure-Object -Average -Minimum -Maximum
-$m = $win.ms | Measure-Object -Average -Minimum -Maximum
-$d = $win.draws | Measure-Object -Average -Minimum -Maximum
-
+if ($Arm) { "ARM     $Arm" }
 '{0}: last {1} s ({2} -> {3}, {4} fps lines)' -f `
     (Split-Path $LogPath -Leaf), $Seconds, $win[0].ts.ToString('HH:mm:ss'), $last.ToString('HH:mm:ss'), $win.Count
+$s = $win.fps | Measure-Object -Average -Minimum -Maximum
+$m = $win.ms | Measure-Object -Average -Minimum -Maximum
 'FPS     avg {0:N1}  min {1:N1}  max {2:N1}' -f $s.Average, $s.Minimum, $s.Maximum
 'MS      avg {0:N1}  min {1:N1}  max {2:N1}' -f $m.Average, $m.Minimum, $m.Maximum
-if ($d.Count) {
+if ($win[0].draws -ne $null) {
+    $d = $win.draws | Measure-Object -Average -Minimum -Maximum
     'DRAWS   avg {0:N0}  min {1}  max {2}' -f $d.Average, $d.Minimum, $d.Maximum
 }
 
-$ftLines = Select-String -Path $LogPath -Pattern 'frame times:' | Select-Object -Last 800
+$ftLines = Select-String -Path $LogPath -Pattern 'frame times:' -ErrorAction SilentlyContinue | Select-Object -Last 800
 $ft = foreach ($l in $ftLines) {
     $ts = Get-Ts $l.Line
     $t = $l.Line -replace '\x1b\[[0-9;]*m', ''
@@ -80,17 +190,20 @@ if ($ftw) {
 }
 
 function Last-Line([string]$pattern) {
-    Select-String -Path $LogPath -Pattern $pattern | Select-Object -Last 1 | ForEach-Object {
-        $_.Line -replace '\x1b\[[0-9;]*m', ''
-    }
+    $l = Select-String -Path $LogPath -Pattern $pattern -ErrorAction SilentlyContinue | Select-Object -Last 1
+    if ($l) { ($l.Line -replace '\x1b\[[0-9;]*m', '') } else { $null }
 }
 
-'QUEUE   ' + (Last-Line 'textures picked by index, the queue: .*waiting for their memory')
-'ROOM    ' + (Last-Line 'the texture queue.s room:')
-'NEUTRAL ' + (Last-Line 'neutral texture in the place of one not there')
-'FG      ' + (Last-Line 'FSR 3 frame generation: \d+ presents with it on')
+$q = Last-Line 'textures picked by index, the queue: .*waiting for their memory'
+if ($q) { 'QUEUE   ' + $q }
+$r = Last-Line 'the texture queue.s room:'
+if ($r) { 'ROOM    ' + $r }
+$n = Last-Line 'neutral texture in the place of one not there'
+if ($n) { 'NEUTRAL ' + $n }
+$fg = Last-Line 'FSR 3 frame generation: \d+ presents with it on'
+if ($fg) { 'FG      ' + $fg }
 
-$crash = Select-String -Path $LogPath -Pattern 'first-chance exception|unhandled exception|write 0x[0-9a-fA-F]+: read-only' | Select-Object -Last 3
+$crash = Select-String -Path $LogPath -Pattern 'first-chance exception|unhandled exception|write 0x[0-9a-fA-F]+: read-only|host GPU failure|device removed' -ErrorAction SilentlyContinue | Select-Object -Last 3
 if ($crash) {
     'CRASH'
     $crash | ForEach-Object { $_.Line -replace '\x1b\[[0-9;]*m', '' }
