@@ -331,8 +331,8 @@ pub(crate) fn ready(p: &Arc<Pending>) -> Option<&HostPipeline> {
     }
     if p.made.get().is_none() {
         start(p, REQUESTED);
-        if let Some(budget) = pipeline_wait_budget()
-            && !waits_for_all()
+        if !p.lasting()
+            && let Some(budget) = pipeline_wait_budget()
         {
             wait_budgeted(p, frame, budget);
         } else if waits_for_all() {
@@ -383,22 +383,16 @@ fn pipeline_wait_budget() -> Option<Duration> {
 /// compile (a tenth of a second mostly; graphics ones are made on the
 /// waiting thread), so it is waited for too.
 fn waits_for_all() -> bool {
-    // Dynamic (PEACHES analysis): only block endlessly while the title is
-    // at its menu (HOLD) or building render phases (AT_PHASES). During
-    // gameplay the endless path is off, so `ready` takes the budgeted path
-    // (if LARP_PIPELINE_WAIT_MS is set) or the bounded wait+wait_lasting
-    // path instead of blocking 1-2 s per pipeline.
-    static LOGGED: OnceLock<()> = OnceLock::new();
-    let on = HEARTBEAT.load(Ordering::Relaxed) != 0
-        && (HOLD.load(Ordering::Relaxed) || AT_PHASES.load(Ordering::Relaxed));
-    LOGGED.get_or_init(|| {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| {
+        let on = HEARTBEAT.load(Ordering::Relaxed) != 0;
         tracing::info!(
             on,
             "pipelines: draws and dispatches wait for every pipeline being made, however long (where the title's \
              watchdog is fed)"
         );
-    });
-    on
+        on
+    })
 }
 
 /// The title's watchdog heartbeat (0: not known for this build).
@@ -1164,29 +1158,6 @@ impl Queue {
     }
 
     fn pop(&mut self) -> Option<Arc<Pending>> {
-        // Per-frame cap (PEACHES analysis, fix B): during gameplay, only
-        // pop N pipelines per frame so a 30K burst spreads over thousands
-        // of frames instead of overwhelming the GPU. Uncapped while the title
-        // stands at its menu (holding_input), where the whole queue is meant
-        // to drain. LARP_PIPELINES_PER_FRAME sets N (default 8; 0 = uncapped).
-        if !super::holding_input() {
-            let cap = POP_CAP.get_or_init(|| {
-                std::env::var("LARP_PIPELINES_PER_FRAME")
-                    .ok()
-                    .and_then(|v| v.trim().parse::<usize>().ok())
-                    .unwrap_or(8)
-            });
-            if *cap > 0 {
-                let frame = crate::frame::current();
-                if POP_FRAME.load(Ordering::Relaxed) != frame {
-                    POP_FRAME.store(frame, Ordering::Relaxed);
-                    POPS_THIS_FRAME.store(0, Ordering::Relaxed);
-                }
-                if POPS_THIS_FRAME.load(Ordering::Relaxed) >= *cap {
-                    return None;
-                }
-            }
-        }
         // A requested entry can have been claimed by a title thread ([`claim`]).
         let requested = std::iter::from_fn(|| self.requested.pop_front())
             .find(|p| p.queue_state.load(Ordering::Relaxed) == REQUESTED);
@@ -1195,22 +1166,12 @@ impl Queue {
             std::iter::from_fn(|| self.queued.pop_front()).find(|p| p.queue_state.load(Ordering::Relaxed) == QUEUED)
         })?;
         p.queue_state.store(MAKING, Ordering::Relaxed);
-        if !super::holding_input() {
-            let cap = POP_CAP.get_or_init(|| 8);
-            if *cap > 0 {
-                POPS_THIS_FRAME.fetch_add(1, Ordering::Relaxed);
-            }
-        }
         Some(p)
     }
 }
 
 static QUEUE: Mutex<Queue> = Mutex::new(Queue::new());
 static AVAILABLE: Condvar = Condvar::new();
-/// Per-frame pipeline-pop cap (PEACHES analysis, fix B). See `Queue::pop`.
-static POP_FRAME: AtomicU64 = AtomicU64::new(0);
-static POPS_THIS_FRAME: AtomicUsize = AtomicUsize::new(0);
-static POP_CAP: OnceLock<usize> = OnceLock::new();
 
 /// Queues `p`, or puts it ahead of the queued for a draw that asks. Queue
 /// changes and worker claims happen under the same lock.
@@ -1241,12 +1202,7 @@ fn next() -> Arc<Pending> {
         if let Some(p) = queue.pop() {
             return p;
         }
-        // Short timeout so workers wake periodically to re-check the per-frame
-        // cap (otherwise they sleep forever when capped).
-        let (q, _) = AVAILABLE
-            .wait_timeout(queue, Duration::from_millis(16))
-            .unwrap_or_else(|e| e.into_inner());
-        queue = q;
+        queue = AVAILABLE.wait(queue).unwrap_or_else(|e| e.into_inner());
     }
 }
 
