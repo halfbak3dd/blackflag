@@ -580,6 +580,40 @@ pub(crate) fn host_pipeline<'a>(this: This) -> Option<&'a host::HostPipeline> {
     make::ready(&pipeline(this).host)
 }
 
+/// A pipeline kept alive while a dispatch dropped for it waits to be
+/// replayed ([`crate::draw`]'s deferred dispatches). Holding the `Arc` keeps
+/// the making and the host pipeline alive after the title releases the
+/// title-side pipeline.
+pub(crate) type PendingPipeline = std::sync::Arc<make::Pending>;
+
+/// The pending pipeline of `this` if it is a lasting compute pipeline still
+/// being made: a dispatch with it that the host list cannot record is a
+/// candidate for deferred replay.
+pub(crate) fn defer_candidate(this: This) -> Option<PendingPipeline> {
+    if this.is_null() || is_skipped(this) || is_builder(this) {
+        return None;
+    }
+    let p = &pipeline(this).host;
+    (p.being_made() && p.lasting_compute()).then(|| p.clone())
+}
+
+/// `p`'s host pipeline if a worker has made it, without waiting.
+pub(crate) fn defer_ready(p: &PendingPipeline) -> Option<&host::HostPipeline> {
+    p.ready_now()
+}
+
+/// Queues `p` for a worker without waiting, for a dispatch kept for deferred
+/// replay. False when there is no worker to make it (the caller uses the
+/// normal waiting path).
+pub(crate) fn defer_request(p: &PendingPipeline) -> bool {
+    make::request(p)
+}
+
+/// `p`'s key, for diagnostics.
+pub(crate) fn defer_key(p: &PendingPipeline) -> &str {
+    p.key()
+}
+
 /// The quad mask variant of a title pipeline's host pipeline: its pixel
 /// program's variant in place of the program (`Shader::quad_translated`), or a
 /// pixel stage that kills by the mask where it has none, and the sample mask

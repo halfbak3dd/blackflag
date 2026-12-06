@@ -213,6 +213,25 @@ impl Pending {
             || self.shaders.iter().any(|s| crate::draw::BAKE_PIXEL_SHADERS.contains(&s.hash.as_str()))
     }
 
+    /// Whether a worker is still making it: nothing is known yet, neither
+    /// that it will be made nor that it was refused.
+    pub(crate) fn being_made(&self) -> bool {
+        self.made.get().is_none()
+    }
+
+    /// Its host pipeline if it is made, without asking for it or waiting:
+    /// `None` while it is being made and when it was refused.
+    pub(crate) fn ready_now(&self) -> Option<&HostPipeline> {
+        self.made.get()?.as_ref()
+    }
+
+    /// A lasting compute pipeline: the work of a dispatch with it is read
+    /// by later passes and frames, so a dropped one is worth replaying
+    /// ([`crate::draw`]'s deferred dispatches).
+    pub(crate) fn lasting_compute(&self) -> bool {
+        self.computes() && self.lasting()
+    }
+
     /// Its shaders with the title's names for them, from their containers
     /// (diagnostics).
     #[cfg(feature = "diagnostics")]
@@ -366,6 +385,28 @@ fn pipeline_wait_budget() -> Option<Duration> {
         }
         budget
     })
+}
+
+/// Asks for `p` without waiting, for a dispatch kept for deferred replay
+/// instead of blocking the title thread in [`ready`]: marks the first ask and
+/// queues it ahead of the unasked. False when there are no worker threads
+/// (the caller keeps the normal waiting path; `start` would make it here).
+pub(crate) fn request(p: &Arc<Pending>) -> bool {
+    let frame = crate::frame::current();
+    if p.asked.load(Ordering::Relaxed) == u64::MAX
+        && p.asked.compare_exchange(u64::MAX, frame, Ordering::Relaxed, Ordering::Relaxed).is_ok()
+        && let Some(base) = &p.base
+    {
+        // The next start makes the variant with its pipeline ([`listed`]).
+        super::created::note_quad(&base.key);
+    }
+    if !workers() {
+        return false;
+    }
+    if p.made.get().is_none() {
+        start(p, REQUESTED);
+    }
+    true
 }
 
 /// Whether a draw or dispatch whose pipeline is being made waits for it,
@@ -1158,6 +1199,29 @@ impl Queue {
     }
 
     fn pop(&mut self) -> Option<Arc<Pending>> {
+        // Per-frame cap (PEACHES analysis, fix B): during gameplay, only
+        // pop N pipelines per frame so a 30K burst spreads over thousands
+        // of frames instead of overwhelming the GPU. Uncapped while the title
+        // stands at its menu (holding_input), where the whole queue is meant
+        // to drain. LARP_PIPELINES_PER_FRAME sets N (default 8; 0 = uncapped).
+        if !super::holding_input() {
+            let cap = POP_CAP.get_or_init(|| {
+                std::env::var("LARP_PIPELINES_PER_FRAME")
+                    .ok()
+                    .and_then(|v| v.trim().parse::<usize>().ok())
+                    .unwrap_or(8)
+            });
+            if *cap > 0 {
+                let frame = crate::frame::current();
+                if POP_FRAME.load(Ordering::Relaxed) != frame {
+                    POP_FRAME.store(frame, Ordering::Relaxed);
+                    POPS_THIS_FRAME.store(0, Ordering::Relaxed);
+                }
+                if POPS_THIS_FRAME.load(Ordering::Relaxed) >= *cap {
+                    return None;
+                }
+            }
+        }
         // A requested entry can have been claimed by a title thread ([`claim`]).
         let requested = std::iter::from_fn(|| self.requested.pop_front())
             .find(|p| p.queue_state.load(Ordering::Relaxed) == REQUESTED);
@@ -1166,12 +1230,21 @@ impl Queue {
             std::iter::from_fn(|| self.queued.pop_front()).find(|p| p.queue_state.load(Ordering::Relaxed) == QUEUED)
         })?;
         p.queue_state.store(MAKING, Ordering::Relaxed);
+        if !super::holding_input() {
+            let cap = POP_CAP.get_or_init(|| 8);
+            if *cap > 0 {
+                POPS_THIS_FRAME.fetch_add(1, Ordering::Relaxed);
+            }
+        }
         Some(p)
     }
 }
 
 static QUEUE: Mutex<Queue> = Mutex::new(Queue::new());
 static AVAILABLE: Condvar = Condvar::new();
+static POP_FRAME: AtomicU64 = AtomicU64::new(0);
+static POPS_THIS_FRAME: AtomicUsize = AtomicUsize::new(0);
+static POP_CAP: OnceLock<usize> = OnceLock::new();
 
 /// Queues `p`, or puts it ahead of the queued for a draw that asks. Queue
 /// changes and worker claims happen under the same lock.
@@ -1202,7 +1275,10 @@ fn next() -> Arc<Pending> {
         if let Some(p) = queue.pop() {
             return p;
         }
-        queue = AVAILABLE.wait(queue).unwrap_or_else(|e| e.into_inner());
+        let (q, _) = AVAILABLE
+            .wait_timeout(queue, Duration::from_millis(16))
+            .unwrap_or_else(|e| e.into_inner());
+        queue = q;
     }
 }
 

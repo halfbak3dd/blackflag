@@ -300,6 +300,28 @@ pub(crate) fn unmake_shown(handle: u64, texture: &windows::Win32::Graphics::Dire
     }
 }
 
+/// Keeps the title heap at `at` alive with an extra reference, for a
+/// deferred dispatch whose recorded state names it after the title may have
+/// released it (the object's drop is what removes it from [`SHADER_HEAPS`]).
+pub(crate) fn keep_heap(at: usize) {
+    if at != 0 {
+        object::add_ref(at as This);
+    }
+}
+
+/// Gives back a reference taken by [`keep_heap`].
+pub(crate) fn let_heap_go(at: usize) {
+    if at != 0 {
+        object::release_boxed::<Heap>(at as This);
+    }
+}
+
+/// Whether the title heap at `at` is registered as live. (A heap that is not
+/// shader-visible is not registered: a dispatch's heaps are.)
+pub(crate) fn heap_live(at: usize) -> bool {
+    SHADER_HEAPS.read().unwrap_or_else(|e| e.into_inner()).iter().any(|&(_, _, h)| h == at)
+}
+
 /// Gives back dynamic slots of the host heap behind the title heap at
 /// `heap`, if that heap still exists.
 pub(crate) fn release_dynamic(heap: usize, first: u32, n: u32) {

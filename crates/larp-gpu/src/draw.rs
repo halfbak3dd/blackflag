@@ -1518,6 +1518,238 @@ pub(crate) fn take_dropped() -> u64 {
 pub(crate) fn dropped_now() -> u64 {
     DROPPED.load(Ordering::Relaxed)
 }
+
+// ---------------------------------------------------------------------------
+// Deferred replay of dispatches dropped while a lasting compute pipeline is
+// being made (see `docs/larp-deferred-replay-patch.md`).
+//
+// A dispatch that `host_pipeline` cannot run yet is not lost if its pipeline
+// is a lasting compute one and its bindings are all root views or root
+// constants: the record below keeps enough of the draw state to bind and
+// dispatch again once the pipeline is made. A record is replayed only if no
+// later draw, dispatch or indirect execution that we could enumerate touched
+// any of its root views, and if every root view still resolves to the same
+// host copy of title memory. Anything we cannot bound (a descriptor table
+// root, a shader that reads or writes title memory by address, a view the
+// program picks by an index) makes the record a skip: a wrong replay is worse
+// than a skip.
+//
+// TODO(deferred-draw): the bake draws (`BAKE_PIXEL_SHADERS`) need the full
+// graphics state: pipeline and graphics PSO, root signature and graphics
+// roots, heaps, render targets and depth (with their views and states),
+// viewports, scissors, blend factor, stencil reference, depth bounds,
+// topology, vertex buffers (address, size, stride, the host copies the
+// recording used), the index buffer (address, size, format, host copy), the
+// input layout the pipeline reads, the quad sample mask, and whether the
+// rectangle path would expand the vertices. Bound to a stale target they
+// would paint into another frame's picture; no replay is implemented for
+// them until that state can be captured and checked as a whole.
+// ---------------------------------------------------------------------------
+
+/// The most dispatches replayed in one title frame.
+const DEFER_PER_FRAME: usize = 64;
+/// The most records kept waiting; the oldest is let go past this.
+const DEFER_MAX: usize = 256;
+/// Frames a record may wait before it is let go.
+const DEFER_EXPIRE_FRAMES: u64 = 300;
+
+/// A resource a recorded command may touch: title memory `[start, end)`
+/// (buffers and their views), or a title texture by resource number. The
+/// two never meet.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum DeferKey {
+    Range(u64, u64),
+    Texture(usize),
+}
+
+impl DeferKey {
+    /// Whether the two name memory (or a texture) in common.
+    fn meets(&self, other: &Self) -> bool {
+        match (self, other) {
+            (Self::Range(a, b), Self::Range(c, d)) => a < d && c < b,
+            (Self::Texture(a), Self::Texture(b)) => a == b,
+            _ => false,
+        }
+    }
+}
+
+/// A root view's title memory and the host copy the dropped dispatch was
+/// recorded against. The same `Arc` must still be found for the address at
+/// replay: a title address reused for another buffer is a skip.
+struct DeferView {
+    address: u64,
+    end: u64,
+    copy: std::sync::Arc<crate::shadow::Shadow>,
+}
+
+/// One compute dispatch dropped while its lasting pipeline was being made.
+struct DeferredDispatch {
+    /// Holds the pipeline (and its making) alive after the title releases the
+    /// title-side object.
+    pending: crate::pipeline::PendingPipeline,
+    key: String,
+    heaps: [usize; 2],
+    roots: Vec<Root>,
+    views: Vec<DeferView>,
+    /// The dispatch dimensions as the title passed them; `threads` says they
+    /// counted threads rather than groups.
+    asked: [u32; 3],
+    threads: bool,
+    frame: u64,
+    /// The command sequence of the drop; a later touch is `seq > this`.
+    seq: u64,
+    /// The opaque-command count at the drop; another means something we
+    /// could not enumerate may have touched the views.
+    opaque: u64,
+}
+
+#[derive(Default)]
+struct Defers {
+    queue: Vec<DeferredDispatch>,
+    /// What enumerated commands have touched since the oldest record, in
+    /// order: a key and the sequence of the command.
+    touches: Vec<(DeferKey, u64)>,
+    /// The frame the replay/skip counters are of.
+    frame: Option<u64>,
+    replayed: u64,
+    skipped: u64,
+    /// Replays tried this frame: the [`DEFER_PER_FRAME`] budget, counted
+    /// before the bind (a failed bind is work too).
+    attempted: usize,
+}
+
+impl Drop for DeferredDispatch {
+    fn drop(&mut self) {
+        // Give back the references [`crate::descriptor::keep_heap`] took.
+        crate::descriptor::let_heap_go(self.heaps[0]);
+        crate::descriptor::let_heap_go(self.heaps[1]);
+    }
+}
+
+static DEFERS: std::sync::Mutex<Option<Defers>> = std::sync::Mutex::new(None);
+/// Records waiting; zero means no command needs its views noted.
+static DEFER_PENDING: AtomicU64 = AtomicU64::new(0);
+/// Commands enumerated, for "later than the dropped dispatch".
+static DEFER_SEQ: AtomicU64 = AtomicU64::new(0);
+/// Commands whose views could not be enumerated: every record waiting is let
+/// go, since nothing tells what they might have touched.
+static DEFER_OPAQUE: AtomicU64 = AtomicU64::new(0);
+
+fn defers() -> std::sync::MutexGuard<'static, Option<Defers>> {
+    DEFERS.lock().unwrap_or_else(|e| e.into_inner())
+}
+
+/// A recorded command the layer cannot bound (a copy): no waiting deferred
+/// dispatch may be replayed, since nothing tells what memory it read or wrote.
+pub(crate) fn note_unbounded() {
+    if DEFER_PENDING.load(Ordering::Relaxed) != 0 {
+        DEFER_OPAQUE.fetch_add(1, Ordering::Relaxed);
+    }
+}
+
+/// Whether deferred replay is on (`LARP_DEFER_REPLAY=1` turns it on; unset or
+/// `0` is the old wait, for an A/B run with `LARP_CAPTURE`).
+fn defer_enabled() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var("LARP_DEFER_REPLAY").as_deref() == Ok("1"))
+}
+
+/// Diagnostics: log each record, replay and skip with its full state
+/// (`LARP_DEFER_REPLAY_CHECK=1`).
+#[cfg(feature = "diagnostics")]
+fn defer_check() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var("LARP_DEFER_REPLAY_CHECK").as_deref() == Ok("1"))
+}
+
+/// The range key of a root view: its title memory when the address is a
+/// buffer's, else its own address. A size of 0 (not recorded) takes the rest
+/// of the buffer when the copy is known.
+fn defer_root_key(address: u64, size: u64) -> DeferKey {
+    if size != 0 {
+        return DeferKey::Range(address, address.saturating_add(size));
+    }
+    match crate::shadow::find(address, 1) {
+        Some(copy) => {
+            let (start, len) = copy.span();
+            DeferKey::Range(address, start.saturating_add(len))
+        }
+        None => DeferKey::Range(address, address.saturating_add(4)),
+    }
+}
+
+/// The host copy a captured root view names, if it is buffer memory.
+fn defer_view(address: u64, size: u64) -> Option<DeferView> {
+    let copy = crate::shadow::find(address, 1)?;
+    let (start, len) = copy.span();
+    if address < start || address >= start.saturating_add(len) {
+        return None;
+    }
+    let end = if size == 0 {
+        start.saturating_add(len)
+    } else {
+        address.saturating_add(size).min(start.saturating_add(len))
+    };
+    Some(DeferView { address, end, copy })
+}
+
+/// The key a descriptor's view names, if it names buffer memory; `None` for
+/// a texture view (which no captured root view can be).
+fn defer_view_key(view: &View) -> Option<DeferKey> {
+    if let Some((at, len)) = crate::descriptor::host::buffer_range(view) {
+        return Some(DeferKey::Range(at, at.saturating_add(len.max(1))));
+    }
+    // Buffer views `buffer_range` does not shape: a constant buffer's
+    // address and size, a whole resource with no description.
+    match view {
+        View::Constant(address, size) => {
+            return Some(DeferKey::Range(*address, address.saturating_add(u64::from(*size).max(1))));
+        }
+        View::Shader(r, None) | View::Unordered(r, _, None) => {
+            if let Some((base, size)) = crate::resource::buffer_bytes(*r as This) {
+                return Some(DeferKey::Range(base as u64, (base as u64).saturating_add(size.max(1))));
+            }
+        }
+        _ => {}
+    }
+    if view.is_buffer() {
+        // A buffer view whose range we cannot read: the command must not be
+        // trusted to have touched nothing.
+        return None;
+    }
+    match view {
+        View::Unordered(r, _, _) => Some(DeferKey::Texture(*r)),
+        View::Placed(true, _, desc) => {
+            Some(DeferKey::Texture((u64::from(desc[10]) | u64::from(desc[11]) << 32) as usize))
+        }
+        _ => None,
+    }
+}
+
+fn defer_record(d: &mut Defers, record: DeferredDispatch) {
+    if d.queue.len() >= DEFER_MAX {
+        let let_go = d.queue.remove(0);
+        tracing::debug!(
+            frame = let_go.frame,
+            pipeline = %let_go.key,
+            "deferred dispatch: let go, too many waiting"
+        );
+    }
+    d.queue.push(record);
+    DEFER_PENDING.store(d.queue.len() as u64, Ordering::Relaxed);
+}
+
+/// `record`'s views met a later command: a texture key only meets a texture
+/// view, which a captured root view is not.
+fn defer_touched(d: &Defers, record: &DeferredDispatch) -> bool {
+    if record.opaque != DEFER_OPAQUE.load(Ordering::Relaxed) {
+        return true;
+    }
+    d.touches.iter().any(|&(key, seq)| {
+        seq > record.seq && record.views.iter().any(|v| key.meets(&DeferKey::Range(v.address, v.end)))
+    })
+}
+
 /// A root SRV's dynamic slot in a list, and the host copy it shows.
 type RootSlot = (u32, Option<std::sync::Arc<crate::shadow::Shadow>>);
 
@@ -2706,7 +2938,22 @@ impl State {
         if crate::pipeline::is_skipped(self.pipeline as This) {
             return false;
         }
+        // Replays first: they must record before this draw, and doing them
+        // before the pipeline lookup keeps no borrow of this draw's
+        // `HostPipeline` across them.
+        self.defer_flush(list);
         let Some(p) = crate::pipeline::host_pipeline(self.pipeline as This) else {
+            // TODO(deferred-draw): the bake draws (BAKE_PIXEL_SHADERS) are the
+            // other lasting work a drop loses. Their replay needs the full
+            // graphics state captured and checked as a whole (pipeline and
+            // graphics PSO, root signature and roots, heaps, targets and
+            // depth with their views and states, viewports, scissors, blend,
+            // stencil, depth bounds, topology, vertex and index buffers with
+            // their host copies, the input layout, the quad sample mask, and
+            // whether rectangles would be expanded). Bound to a stale target
+            // that would paint into another frame's picture; no capture is
+            // made until that state can be kept safe, so the draw is dropped
+            // as before.
             return false;
         };
         if p.compute || p.mesh != mesh {
@@ -2725,6 +2972,9 @@ impl State {
             return false;
         }
         self.targets_used(list);
+        // Blocks any waiting replay that names one of this draw's views (it
+        // records after them, on the same list).
+        self.note_command(p, false);
         #[cfg(feature = "diagnostics")]
         {
             use std::hash::{Hash, Hasher};
@@ -3724,7 +3974,13 @@ impl State {
     ///   two (texture transitions the layer records at binds are not
     ///   counted as barrier calls: an upper bound).
     #[cfg(feature = "diagnostics")]
-    fn note_views(&mut self, list: &HostList, compute: bool, indirect: Option<Option<(u64, u64)>>) {
+    fn note_views(
+        &mut self,
+        list: &HostList,
+        p: &HostPipeline,
+        compute: bool,
+        indirect: Option<Option<(u64, u64)>>,
+    ) {
         let (calls, ordering) = crate::barriers::epochs(list);
         let id = list.id();
         let mut views = std::mem::take(&mut self.views);
@@ -3734,7 +3990,7 @@ impl State {
             views.list = id;
         }
         views.keys.clear();
-        let stores = self.view_keys(compute, &mut views.keys);
+        let stores = self.view_keys(p, compute, &mut views.keys);
         if let Some(record) = indirect {
             use crate::barriers::Execution;
             let first = !std::mem::replace(&mut views.indirect, true);
@@ -3776,10 +4032,7 @@ impl State {
     /// a program picks from the heap by index are not seen. Whether a stage
     /// may store.
     #[cfg(feature = "diagnostics")]
-    fn view_keys(&self, compute: bool, keys: &mut Vec<ViewKey>) -> bool {
-        let Some(p) = crate::pipeline::host_pipeline(self.pipeline as This) else {
-            return false;
-        };
+    fn view_keys(&self, p: &HostPipeline, compute: bool, keys: &mut Vec<ViewKey>) -> bool {
         let roots = self.roots_ref(compute);
         let mut stores = false;
         for stage in &p.stages {
@@ -3841,6 +4094,21 @@ impl State {
             );
             return;
         }
+        // Replays first, so this dispatch records after them, and before the
+        // pipeline lookup so no borrow of this dispatch's `HostPipeline` is
+        // held across them.
+        self.defer_flush(list);
+        // A lasting compute pipeline that is still being made: keep the
+        // dispatch and return instead of waiting for the pipeline here. This
+        // is the wait that used to block the title thread. If the record
+        // cannot be bounded (a table root, a texture root, no worker), fall
+        // through to the normal waiting path.
+        if defer_enabled()
+            && let Some(pending) = crate::pipeline::defer_candidate(self.pipeline as This)
+            && self.defer_dispatch(list, pending, [x, y, z], threads)
+        {
+            return;
+        }
         let Some(p) = crate::pipeline::host_pipeline(self.pipeline as This) else {
             once!(
                 pipeline = format_args!("{:#x}", self.pipeline),
@@ -3862,7 +4130,378 @@ impl State {
             DROPPED.fetch_add(1, Ordering::Relaxed);
             return;
         }
-        let asked = [x, y, z];
+        self.note_command(p, true);
+        self.run_dispatch(list, p, [x, y, z], threads, true);
+    }
+
+    /// Records the dispatch for deferred replay, if its bindings can be
+    /// bounded: every compute root is a root view or constants (no descriptor
+    /// table, whose entries may be rewritten before the replay), and every
+    /// root view names a host copy of buffer memory that can be found again.
+    /// Returns whether it was recorded; false leaves the dispatch to the
+    /// normal waiting path.
+    fn defer_dispatch(
+        &mut self,
+        list: &HostList,
+        pending: crate::pipeline::PendingPipeline,
+        asked: [u32; 3],
+        threads: bool,
+    ) -> bool {
+        if !defer_enabled() {
+            return false;
+        }
+        // Queue it for a worker without waiting. With no worker the normal
+        // path runs (and makes it here, as before).
+        if !crate::pipeline::defer_request(&pending) {
+            return false;
+        }
+        for root in &self.compute {
+            if matches!(root, Root::Table(_)) {
+                tracing::debug!(
+                    pipeline = %crate::pipeline::defer_key(&pending),
+                    "deferred dispatch: not recorded, a descriptor table root may be rewritten before a replay"
+                );
+                return false;
+            }
+        }
+        let mut views = Vec::new();
+        for root in &self.compute {
+            if let Root::View(address, size) = root {
+                let Some(view) = defer_view(*address, *size) else {
+                    tracing::debug!(
+                        pipeline = %crate::pipeline::defer_key(&pending),
+                        address = format_args!("{address:#x}"),
+                        "deferred dispatch: not recorded, a root view is not buffer memory"
+                    );
+                    return false;
+                };
+                views.push(view);
+            }
+        }
+        let key = crate::pipeline::defer_key(&pending).to_owned();
+        // The title may release its heaps while the record waits: keep them.
+        crate::descriptor::keep_heap(self.heaps[0]);
+        crate::descriptor::keep_heap(self.heaps[1]);
+        let record = DeferredDispatch {
+            key: key.clone(),
+            pending,
+            heaps: self.heaps,
+            roots: self.compute.clone(),
+            views,
+            asked,
+            threads,
+            frame: crate::frame::current(),
+            seq: DEFER_SEQ.fetch_add(1, Ordering::Relaxed) + 1,
+            opaque: DEFER_OPAQUE.load(Ordering::Relaxed),
+        };
+        {
+            let mut g = defers();
+            defer_record(g.get_or_insert_with(Defers::default), record);
+        }
+        tracing::debug!(
+            frame = crate::frame::current(),
+            pipeline = %key,
+            groups = ?asked,
+            threads,
+            "deferred dispatch: recorded, its pipeline is being made"
+        );
+        #[cfg(not(feature = "diagnostics"))]
+        let _ = list;
+        #[cfg(feature = "diagnostics")]
+        if defer_check() {
+            crate::capture::op(std::ptr::from_ref(list) as usize, || {
+                format!("deferred dispatch recorded: {key} at {asked:?} threads {threads}")
+            });
+        }
+        // It is dropped for this frame (the title-side count already saw it)
+        // and counted again as a dispatch when the replay runs.
+        DROPPED.fetch_add(1, Ordering::Relaxed);
+        true
+    }
+
+    /// While a record waits: notes the root views and table views this
+    /// command may touch, for the target lifetime check. A command whose
+    /// views cannot all be enumerated lets every waiting record go
+    /// ([`DEFER_OPAQUE`]).
+    fn note_command(&mut self, p: &HostPipeline, compute: bool) {
+        if DEFER_PENDING.load(Ordering::Relaxed) == 0 {
+            return;
+        }
+        let mut keys = Vec::new();
+        let whole = self.command_keys(p, compute, &mut keys);
+        let seq = DEFER_SEQ.fetch_add(1, Ordering::Relaxed) + 1;
+        let mut g = defers();
+        let Some(d) = g.as_mut() else { return };
+        if !whole {
+            DEFER_OPAQUE.fetch_add(1, Ordering::Relaxed);
+            return;
+        }
+        for key in keys {
+            d.touches.push((key, seq));
+        }
+        // Keep the touches of the oldest records only; older ones cannot
+        // matter to any record that is still waiting.
+        if d.touches.len() > 8192 {
+            let oldest = d.queue.iter().map(|r| r.seq).min().unwrap_or(seq);
+            d.touches.retain(|&(_, at)| at > oldest);
+        }
+    }
+
+    /// The resources a command may read or write through its roots and its
+    /// stages' tables, as far as they can be enumerated. False when a stage
+    /// reads or writes title memory by address, picks a view by an index, or
+    /// names a buffer view whose range cannot be read: nothing then bounds
+    /// what it may touch.
+    fn command_keys(&self, p: &HostPipeline, compute: bool, keys: &mut Vec<DeferKey>) -> bool {
+        let roots = self.roots_ref(compute);
+        let mut whole = true;
+        for root in roots {
+            match root {
+                Root::View(address, size) => keys.push(defer_root_key(*address, *size)),
+                Root::Table(_) | Root::Constants(_) | Root::None => {}
+            }
+        }
+        for stage in &p.stages {
+            let plan = &stage.plan;
+            let t = stage.translated();
+            let picks_by_index = plan.tables.iter().any(|t| !t.indexed.is_empty())
+                || stage
+                    .root_srvs
+                    .iter()
+                    .any(|&(slot, _)| slot == larp_shader::emit::SLOT_STRIDES);
+            if plan.memory
+                || plan.structures
+                || stage.walks_listed
+                || stage.heap_structures
+                || t.stores_by_address
+                || picks_by_index
+            {
+                whole = false;
+            }
+            for u in t.used.iter().filter(|u| u.root == RootType::Table) {
+                let Some(Root::Table(table)) = roots.get(usize::from(u.slot)) else {
+                    continue;
+                };
+                let Some(view) = crate::descriptor::view(table + u64::from(u.table_offset_dwords) * 4) else {
+                    whole = false;
+                    continue;
+                };
+                match defer_view_key(&view) {
+                    Some(key) => keys.push(key),
+                    None if view.is_buffer() => whole = false,
+                    // A texture view: no captured root view is a texture.
+                    None => {}
+                }
+            }
+        }
+        whole
+    }
+
+    /// Replays the waiting dispatches whose pipeline is made, oldest first,
+    /// at most [`DEFER_PER_FRAME`] in a frame. A record whose views a later
+    /// command touched, whose host copies changed, or whose program turns
+    /// out to read or write more than its roots is skipped and logged.
+    fn defer_flush(&mut self, list: &HostList) {
+        if !defer_enabled() || DEFER_PENDING.load(Ordering::Relaxed) == 0 {
+            return;
+        }
+        let frame = crate::frame::current();
+        let mut batch = Vec::new();
+        {
+            let mut g = defers();
+            let Some(d) = g.as_mut() else { return };
+            if d.frame != Some(frame) {
+                if let Some(previous) = d.frame
+                    && d.replayed + d.skipped > 0
+                {
+                    tracing::debug!(
+                        frame = previous,
+                        replayed = d.replayed,
+                        skipped = d.skipped,
+                        pending = d.queue.len(),
+                        "deferred replay: this frame"
+                    );
+                }
+                d.frame = Some(frame);
+                d.replayed = 0;
+                d.skipped = 0;
+                d.attempted = 0;
+            }
+            let budget = DEFER_PER_FRAME.saturating_sub(d.attempted);
+            let mut i = 0;
+            while i < d.queue.len() && batch.len() < budget {
+                let expired = frame.saturating_sub(d.queue[i].frame) > DEFER_EXPIRE_FRAMES;
+                let refused = !d.queue[i].pending.being_made() && d.queue[i].pending.ready_now().is_none();
+                if expired || refused {
+                    let gone = d.queue.remove(i);
+                    d.skipped += 1;
+                    tracing::debug!(
+                        frame = gone.frame,
+                        pipeline = %gone.key,
+                        expired,
+                        refused,
+                        "deferred dispatch: let go"
+                    );
+                    continue;
+                }
+                if d.queue[i].pending.ready_now().is_none() {
+                    i += 1;
+                    continue;
+                }
+                if defer_touched(d, &d.queue[i]) {
+                    let gone = d.queue.remove(i);
+                    d.skipped += 1;
+                    tracing::debug!(
+                        pipeline = %gone.key,
+                        "deferred dispatch: skipped, a later command read or wrote its views (or could not be bounded)"
+                    );
+                    continue;
+                }
+                batch.push(d.queue.remove(i));
+                d.attempted += 1;
+            }
+            DEFER_PENDING.store(d.queue.len() as u64, Ordering::Relaxed);
+        }
+        let mut attempted = false;
+        for record in batch {
+            // Another thread may have recorded a command between the
+            // selection and here: check the touches once more before binding.
+            let touched = {
+                let g = defers();
+                g.as_ref().is_some_and(|d| defer_touched(d, &record))
+            };
+            if touched {
+                tracing::debug!(
+                    frame,
+                    pipeline = %record.key,
+                    "deferred dispatch: skipped, a later command reached it before the replay"
+                );
+                let mut g = defers();
+                if let Some(d) = g.as_mut() {
+                    d.skipped += 1;
+                }
+                continue;
+            }
+            attempted = true;
+            match self.defer_replay(list, &record) {
+                Ok(pso) => {
+                    tracing::debug!(
+                        frame,
+                        pipeline = %record.key,
+                        pso = format_args!("{pso:#x}"),
+                        groups = ?record.asked,
+                        threads = record.threads,
+                        "deferred dispatch: replayed"
+                    );
+                    #[cfg(feature = "diagnostics")]
+                    if defer_check() {
+                        crate::capture::op(std::ptr::from_ref(list) as usize, || {
+                            format!(
+                                "deferred dispatch replayed: {} at {:?} threads {}",
+                                record.key, record.asked, record.threads
+                            )
+                        });
+                    }
+                    let mut g = defers();
+                    if let Some(d) = g.as_mut() {
+                        d.replayed += 1;
+                    }
+                }
+                Err(why) => {
+                    tracing::debug!(
+                        frame,
+                        pipeline = %record.key,
+                        why,
+                        "deferred dispatch: skipped"
+                    );
+                    let mut g = defers();
+                    if let Some(d) = g.as_mut() {
+                        d.skipped += 1;
+                    }
+                }
+            }
+        }
+        if attempted {
+            // The list may hold a replayed dispatch's state (or part of a
+            // bind that failed): the next bind sets its own heaps, root
+            // signature and pipeline, and the title's fixed-function state
+            // is set again.
+            self.after_foreign(list);
+        }
+    }
+
+    /// Binds and dispatches one waiting record on `list`, if its pipeline is
+    /// made and every root view still names the same host copy. Returns the
+    /// PSO bound. A fresh [`State`] is bound so the title's own state is not
+    /// disturbed; the caller restores that state with [`State::after_foreign`].
+    fn defer_replay(&mut self, list: &HostList, record: &DeferredDispatch) -> Result<usize, &'static str> {
+        let Some(p) = crate::pipeline::defer_ready(&record.pending) else {
+            return Err("host pipeline is not made");
+        };
+        if !p.compute {
+            return Err("the host pipeline is not compute");
+        }
+        for &heap in &record.heaps {
+            if heap != 0 && !crate::descriptor::heap_live(heap) {
+                return Err("a recorded descriptor heap is gone");
+            }
+        }
+        if p.stages.iter().any(|s| {
+            let t = s.translated();
+            s.plan.memory
+                || s.plan.structures
+                || s.walks_listed
+                || s.heap_structures
+                || t.stores_by_address
+                || s.plan.tables.iter().any(|t| !t.indexed.is_empty())
+                || s.root_srvs
+                    .iter()
+                    .any(|&(slot, _)| slot == larp_shader::emit::SLOT_STRIDES)
+        }) {
+            return Err("the program reads or writes past its enumerated root views");
+        }
+        for view in &record.views {
+            let Some(now) = crate::shadow::find(view.address, 1) else {
+                return Err("a root view's buffer is gone");
+            };
+            if !std::sync::Arc::ptr_eq(&now, &view.copy) {
+                return Err("a root view's address is another host copy");
+            }
+            let (start, len) = now.span();
+            if view.end > start.saturating_add(len) {
+                return Err("a root view's host copy shrank");
+            }
+        }
+        // Last look before recording: a command on another thread may have
+        // been noted while the checks above ran.
+        {
+            let g = defers();
+            if g.as_ref().is_some_and(|d| defer_touched(d, record)) {
+                return Err("a later command reached it before the bind");
+            }
+        }
+        let mut state = State::default();
+        state.heaps = record.heaps;
+        state.compute = record.roots.clone();
+        if !state.bind(list, p, true) {
+            return Err("bind failed");
+        }
+        state.run_dispatch(list, p, record.asked, record.threads, true);
+        Ok(p.pso.as_raw() as usize)
+    }
+
+    /// Records a dispatch on the bound pipeline: its groups (from thread
+    /// counts when `threads`), its markers, the pass recorder and each
+    /// unordered access view's order. `count`: count it as a dispatch (a
+    /// replay counts too; its drop was counted when it was recorded).
+    fn run_dispatch(
+        &mut self,
+        list: &HostList,
+        p: &HostPipeline,
+        asked: [u32; 3],
+        threads: bool,
+        count: bool,
+    ) {
         let [x, y, z] = if threads { groups_of(p, asked) } else { asked };
         #[cfg(feature = "diagnostics")]
         if threads {
@@ -3874,7 +4513,7 @@ impl State {
         #[cfg(not(feature = "diagnostics"))]
         list.note_program(|| self.program_text("dispatch"));
         #[cfg(feature = "diagnostics")]
-        let recorded = self.record_before(list, true, || format!("dispatch {x}x{y}x{z}"));
+        let recorded = self.record_before_p(list, p, true, || format!("dispatch {x}x{y}x{z}"));
         match group_base(p) {
             Some((param, dword)) if x > crate::indirect::PART => {
                 // More than the host runs in one dimension: in parts.
@@ -3897,8 +4536,10 @@ impl State {
         #[cfg(feature = "diagnostics")]
         crate::passrec::after(list, recorded);
         #[cfg(feature = "diagnostics")]
-        self.note_views(list, true, None);
-        DISPATCHED.fetch_add(1, Ordering::Relaxed);
+        self.note_views(list, p, true, None);
+        if count {
+            DISPATCHED.fetch_add(1, Ordering::Relaxed);
+        }
     }
 
     /// With the pass recorder on (`crate::passrec`), before an execution of
@@ -3911,6 +4552,22 @@ impl State {
             return None;
         }
         let p = crate::pipeline::host_pipeline(self.pipeline as This)?;
+        self.record_before_p(list, p, compute, what)
+    }
+
+    /// As [`State::record_before`], with the host pipeline in hand (a
+    /// replayed dispatch's state does not know the title pipeline's address).
+    #[cfg(feature = "diagnostics")]
+    fn record_before_p(
+        &self,
+        list: &HostList,
+        p: &HostPipeline,
+        compute: bool,
+        what: impl FnOnce() -> String,
+    ) -> Option<crate::passrec::Token> {
+        if !crate::passrec::on() {
+            return None;
+        }
         let (targets, depth): (&[usize], _) =
             if compute { (&[], None) } else { (&self.targets, Some((self.depth, self.depth_state != DEPTH_READ))) };
         crate::passrec::before(list, p, what, || self.record_views(p, compute), targets, depth)
@@ -4716,7 +5373,9 @@ impl State {
                     #[cfg(feature = "diagnostics")]
                     self.cells_after(list, cells);
                     #[cfg(feature = "diagnostics")]
-                    self.note_views(list, false, None);
+                    if let Some(p) = crate::pipeline::host_pipeline(self.pipeline as This) {
+                        self.note_views(list, p, false, None);
+                    }
                     DRAWN.fetch_add(1, Ordering::Relaxed);
                     true
                 }
@@ -6093,7 +6752,9 @@ impl State {
             #[cfg(feature = "diagnostics")]
             self.cells_after(list, cells);
             #[cfg(feature = "diagnostics")]
-            self.note_views(list, false, None);
+            if let Some(p) = crate::pipeline::host_pipeline(self.pipeline as This) {
+                self.note_views(list, p, false, None);
+            }
             DRAWN.fetch_add(1, Ordering::Relaxed);
         }
         self.queried(list, ran);
@@ -6267,7 +6928,9 @@ impl State {
             #[cfg(feature = "diagnostics")]
             self.cells_after(list, cells);
             #[cfg(feature = "diagnostics")]
-            self.note_views(list, false, None);
+            if let Some(p) = crate::pipeline::host_pipeline(self.pipeline as This) {
+                self.note_views(list, p, false, None);
+            }
             DRAWN.fetch_add(1, Ordering::Relaxed);
         }
         self.queried(list, ran);
@@ -6314,11 +6977,17 @@ impl State {
         let why = |what: &str| crate::pipeline::note_why(format!("indirect kind {kind}: {what}"));
         #[cfg(not(feature = "diagnostics"))]
         let why = |_: &str| {};
+        // Replays first; an indirect execution is opaque to the target guard,
+        // so nothing waiting survives it.
+        self.defer_flush(list);
         let Some(p) = crate::pipeline::host_pipeline(self.pipeline as This) else {
             #[cfg(feature = "diagnostics")]
             crate::pipeline::note_drop(self.pipeline as This);
             return false;
         };
+        if DEFER_PENDING.load(Ordering::Relaxed) != 0 {
+            DEFER_OPAQUE.fetch_add(1, Ordering::Relaxed);
+        }
         // Indirect rectangles (the title's tiled lighting, 256
         // indirect draws a frame, makes their corners from the vertex
         // number) are completed by the pipeline's geometry stage: the
@@ -6498,7 +7167,12 @@ impl State {
         #[cfg(feature = "diagnostics")]
         self.cells_after(list, cells);
         #[cfg(feature = "diagnostics")]
-        self.note_views(list, kind == DISPATCH, Some(if parts.is_some() { None } else { Some((arguments, len)) }));
+        self.note_views(
+            list,
+            p,
+            kind == DISPATCH,
+            Some(if parts.is_some() { None } else { Some((arguments, len)) }),
+        );
         if kind == DISPATCH {
             DISPATCHED.fetch_add(1, Ordering::Relaxed);
         } else {
