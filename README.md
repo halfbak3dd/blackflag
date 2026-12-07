@@ -46,6 +46,19 @@ finish once. Later starts reuse the cache.
 - **Controller-first defaults**: pad prompts, no mouse on the map, borderless
   output. Change them in `bin\launch.ps1` or the F10 menu.
 
+## Reporting problems
+
+For a crash, hang, TDR or a 1 fps drop, use `series-x-diag.cmd` or
+`series-s-diag.cmd`. They run `bin\larp-diag.exe`, built with the diagnostics
+feature, with DRED crash packets, a 5 s stall dump and pipeline/RT debug logs.
+Same save/settings/cache as the normal run; it is slower, so do not use it for
+normal play.
+
+After reproducing, run `bin\larp.exe zip-logs`; the ZIP appears in
+`logs\larp-logs-<stamp>.zip`. Attach it to a GitHub issue with your GPU and
+driver, CPU/memory, series-x or series-s, and what happened. The ZIP contains
+logs, settings and any DRED data, never the game.
+
 ## Known issues
 
 - **Indoor RT/VBuffer lighting is not fixed.** The same six RT warnings as
