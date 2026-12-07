@@ -60,7 +60,7 @@ pub(crate) struct Shader {
     pub(crate) stage: &'static str,
     /// The first 8 bytes of its BLAKE3, as logged.
     pub(crate) hash: String,
-    container: Vec<u8>,
+    container: Arc<[u8]>,
     translated: OnceLock<Option<Translated>>,
     /// A pixel program's quad mask variant ([`Shader::quad_translated`]).
     quad: OnceLock<Option<Translated>>,
@@ -109,7 +109,7 @@ fn shader_hashed(stage: &'static str, bytes: &[u8], full: blake3::Hash) -> Arc<S
             Arc::new(Shader {
                 stage,
                 hash: full.to_hex()[..16].to_owned(),
-                container: bytes.to_vec(),
+                container: Arc::from(bytes),
                 translated: OnceLock::new(),
                 quad: OnceLock::new(),
             })
@@ -377,7 +377,7 @@ pub(crate) fn quad_mask_stage(first: &Shader) -> Option<Arc<Shader>> {
         stage: "pixel",
         // (not a program's hash: nothing is found by it)
         hash: format!("{}-quad-mask", first.hash),
-        container: Vec::new(),
+        container: Arc::from([]),
         translated,
         quad: OnceLock::new(),
     }))
@@ -580,40 +580,6 @@ pub(crate) fn host_pipeline<'a>(this: This) -> Option<&'a host::HostPipeline> {
     make::ready(&pipeline(this).host)
 }
 
-/// A pipeline kept alive while a dispatch dropped for it waits to be
-/// replayed ([`crate::draw`]'s deferred dispatches). Holding the `Arc` keeps
-/// the making and the host pipeline alive after the title releases the
-/// title-side pipeline.
-pub(crate) type PendingPipeline = std::sync::Arc<make::Pending>;
-
-/// The pending pipeline of `this` if it is a lasting compute pipeline still
-/// being made: a dispatch with it that the host list cannot record is a
-/// candidate for deferred replay.
-pub(crate) fn defer_candidate(this: This) -> Option<PendingPipeline> {
-    if this.is_null() || is_skipped(this) || is_builder(this) {
-        return None;
-    }
-    let p = &pipeline(this).host;
-    (p.being_made() && p.lasting_compute()).then(|| p.clone())
-}
-
-/// `p`'s host pipeline if a worker has made it, without waiting.
-pub(crate) fn defer_ready(p: &PendingPipeline) -> Option<&host::HostPipeline> {
-    p.ready_now()
-}
-
-/// Queues `p` for a worker without waiting, for a dispatch kept for deferred
-/// replay. False when there is no worker to make it (the caller uses the
-/// normal waiting path).
-pub(crate) fn defer_request(p: &PendingPipeline) -> bool {
-    make::request(p)
-}
-
-/// `p`'s key, for diagnostics.
-pub(crate) fn defer_key(p: &PendingPipeline) -> &str {
-    p.key()
-}
-
 /// The quad mask variant of a title pipeline's host pipeline: its pixel
 /// program's variant in place of the program (`Shader::quad_translated`), or a
 /// pixel stage that kills by the mask where it has none, and the sample mask
@@ -759,7 +725,7 @@ fn copy(stage: &'static str, code: &Bytecode) -> Option<Arc<Shader>> {
 
 fn hand_out(
     shaders: Vec<Arc<Shader>>,
-    graphics: Option<Box<host::GraphicsState>>,
+    graphics: Option<Arc<host::GraphicsState>>,
     mut record: created::Record,
     iid: *const Iid,
     out: *mut This,
@@ -843,7 +809,7 @@ pub(crate) extern "system" fn create_compute_x(
 }
 
 /// A pipeline described as a stream: its size and the subobjects, each a
-/// type then its data, padded to 8 bytes.
+/// type then its data, padded to 8 bytes before the next subobject.
 #[repr(C)]
 pub(crate) struct StreamDesc {
     size: usize,
@@ -878,6 +844,29 @@ fn subobject(kind: u32) -> Option<(usize, Option<&'static str>)> {
     }
 }
 
+/// Bytes of a subobject the reader uses, excluding its trailing alignment.
+/// Blend and sample-description subobjects are padded to 8 bytes for the next
+/// subobject, but the final subobject need not include that padding.
+fn subobject_data_size(kind: u32, padded_size: usize) -> usize {
+    let data_size = match kind {
+        8 => std::mem::size_of::<windows::Win32::Graphics::Direct3D12::D3D12_BLEND_DESC>(),
+        17 => std::mem::size_of::<windows::Win32::Graphics::Dxgi::Common::DXGI_SAMPLE_DESC>(),
+        _ => return padded_size,
+    };
+    4 + data_size
+}
+
+/// The exclusive end of a subobject. A missing alignment tail is allowed
+/// only when the subobject's data ends exactly at the end of the stream.
+fn subobject_end(at: usize, padded_size: usize, data_size: usize, total: usize) -> Option<usize> {
+    let data_end = at.checked_add(data_size)?;
+    let padded_end = at.checked_add(padded_size)?;
+    if padded_end <= total {
+        Some(padded_end)
+    } else {
+        (data_end == total).then_some(data_end)
+    }
+}
 /// Device method: a pipeline from a stream; the shaders are kept, and the
 /// graphics state for the host pipeline.
 pub(crate) extern "system" fn create_stream(
@@ -897,7 +886,11 @@ pub(crate) extern "system" fn create_stream(
     let mut graphics = host::GraphicsState::default();
     let mut record = created::Record::new(true);
     let mut at = 0;
-    while at + 8 <= desc.size {
+    while desc
+        .size
+        .checked_sub(at)
+        .is_some_and(|remaining| remaining >= 8)
+    {
         // SAFETY: inside the stream the title passes.
         let kind = unsafe { desc.stream.add(at).cast::<u32>().read_unaligned() };
         let Some((size, stage)) = subobject(kind) else {
@@ -908,20 +901,32 @@ pub(crate) extern "system" fn create_stream(
             );
             break;
         };
+        let data_size = subobject_data_size(kind, size);
+        let Some(end) = subobject_end(at, size, data_size, desc.size) else {
+            tracing::warn!(
+                kind,
+                at,
+                size,
+                data_size,
+                total = desc.size,
+                "pipeline subobject: truncated, the description is rejected"
+            );
+            return E_INVALIDARG;
+        };
         if let Some(stage) = stage {
             // SAFETY: a shader subobject has its bytecode at +8.
             let code = unsafe { &*desc.stream.add(at + 8).cast::<Bytecode>() };
             shaders.extend(copy(stage, code));
         }
-        // SAFETY: a whole subobject of this kind, `size` bytes, lies at `at`.
+        // SAFETY: the subobject's data bytes, `data_size`, were checked above.
         unsafe {
             if graphics.read(kind, desc.stream.add(at)) {
-                record.subobject(kind, desc.stream.add(at), size);
+                record.subobject(kind, desc.stream.add(at), data_size);
             }
         }
-        at += size;
+        at = end;
     }
-    hand_out(shaders, Some(Box::new(graphics)), record, iid, out)
+    hand_out(shaders, Some(Arc::new(graphics)), record, iid, out)
 }
 
 extern "system" fn query(this: This, iid: *const Iid, out: *mut This) -> HRESULT {
@@ -942,9 +947,12 @@ static FUNCTIONS: Table<24> = {
 };
 
 mod blobs;
+pub(crate) use blobs::{WindowsIdentity, set_windows_identity};
 mod created;
 pub(crate) mod host;
 mod make;
+mod manifest;
+pub(crate) mod samplers;
 
 /// Has the blobs' writer append to the lists of the title's creations
 /// (`blobs::save_soon`); called by the host's sweep.
@@ -964,6 +972,9 @@ pub(crate) fn removal_note() -> String {
 pub fn stacks_at_stall(dump: fn()) {
     crate::stall::stacks_with(dump);
 }
+
+pub use make::configure_graphics_pipeline_residency;
+pub(crate) use make::wake;
 
 /// Keeps compiled host pipelines, and the list of the pipelines the title
 /// creates, in `dir` (a folder of the cache) across runs.
@@ -987,6 +998,12 @@ pub fn holding_input() -> bool {
 /// (`make::wait_until_all_made`).
 pub fn wait_until_all_made() {
     make::wait_until_all_made();
+}
+
+/// The detour that calls [`wait_until_all_made`] is placed
+/// (`make::render_phases_hooked`).
+pub fn render_phases_hooked() {
+    make::render_phases_hooked();
 }
 
 /// Before the host device is made (`blobs::prepare_host`).
@@ -1069,4 +1086,39 @@ pub(crate) fn live_quads_report() {
         LIVE_QUADS[0].load(Relaxed),
         LIVE_QUADS[1].load(Relaxed)
     );
+}
+
+#[cfg(test)]
+mod stream_tests {
+    use super::{subobject_data_size, subobject_end};
+
+    #[test]
+    fn stream_subobject_bounds_allow_only_missing_final_padding() {
+        // Blend (336 padded, 332 read) and sample description (16 padded,
+        // 12 read) may omit their final 4-byte alignment tail.
+        assert_eq!(subobject_data_size(8, 336), 332);
+        assert_eq!(subobject_data_size(17, 16), 12);
+        assert_eq!(subobject_end(0, 336, 332, 336), Some(336));
+        assert_eq!(subobject_end(0, 336, 332, 332), Some(332));
+        assert_eq!(subobject_end(0, 16, 12, 12), Some(12));
+
+        // Rasterizer's 48 bytes are its 4-byte type plus 44-byte data, not
+        // trailing padding; other subobjects have no optional tail either.
+        assert_eq!(subobject_data_size(10, 48), 48);
+        assert_eq!(subobject_data_size(9, 8), 8);
+        assert_eq!(subobject_end(0, 48, 48, 48), Some(48));
+        assert_eq!(subobject_end(0, 8, 8, 8), Some(8));
+        assert_eq!(subobject_end(8, 8, 8, 16), Some(16));
+
+        // Partial padding is not enough to start another subobject.
+        assert_eq!(subobject_end(0, 336, 332, 333), None);
+        assert_eq!(subobject_end(0, 336, 332, 335), None);
+        assert_eq!(subobject_end(0, 336, 332, 331), None);
+        assert_eq!(subobject_end(0, 16, 12, 13), None);
+        assert_eq!(subobject_end(0, 16, 12, 15), None);
+
+        // Checked arithmetic still rejects wrapped offsets and ends.
+        assert_eq!(subobject_end(usize::MAX, 8, 4, usize::MAX), None);
+        assert_eq!(subobject_end(usize::MAX - 3, 8, 4, usize::MAX), None);
+    }
 }

@@ -1,70 +1,78 @@
 # blackflag
 
-A community-enhanced compatibility layer for an Xbox Series title, built on
-**larp** (GPL-3.0-or-later). The base is larp's memory architecture
-(heapfeed / sparse tiled resources / pooled placed textures / disk-backed PSO),
-`series-x` 4K, hardware ray tracing, FSR / DLSS / DittoSR, and the shader
-replacements. The delta over larp is the test harness and the A/B methodology;
-optional SSAO/4K only where larp's own path does not cover.
+A community build of **larp** (GPL-3.0-or-later) for an Xbox Series title on
+Windows, focused on the RX 9060 XT 16 GB. This release rebases the project on
+upstream **v1.2.4-amd** and adds two focused changes: smoother background
+pipeline creation and a Quit that does not wait on the title's save-on-exit.
 
 No game files or assets are included. Bring your own copy. Not affiliated with
 or endorsed by the game's developer or publisher.
 
-## Download & install (full build)
+## Download & install (v0.3.0-full)
 
-**Release:** [v0.2.0-full](https://github.com/halfbak3dd/blackflag/releases/tag/v0.2.0-full)
+Release: https://github.com/halfbak3dd/blackflag/releases/tag/v0.3.0-full
 
-The release zip is self-contained: **you only need your own game dump**
-(`game_scarlett_master.exe` + RPF files). Everything else — the Enhanced
-`larp.exe`, D3D12/DLSS/FSR loaders, shader replacements, launchers, harness,
-and docs — is in the zip.
+The release zip is self-contained: you only need your own game dump
+(`game_scarlett_master.exe` + its RPF files). The zip contains the Enhanced
+`larp.exe`, D3D12/FSR runtimes, larp's shader replacements, launchers and docs.
+The NVIDIA DLSS runtime is intentionally not bundled; this is an AMD build.
 
-1. Download `blackflag-full.zip` from the release and extract it (e.g.
-   `C:\Larp`).
-2. Put your game dump in a folder (e.g. `I:\GTA6\ROGUE`).
-3. Run `configure.cmd`, point it to that folder.
-4. (Optional) copy `settings-recommended.ini` over
-   `data\<titleid>\settings.ini` for the RX 9060 XT 16 GB tuning.
-5. Run `series-x.cmd` (4K) or `series-s.cmd` (1080p).
+1. Download `blackflag-full.zip` from the release and extract it
+   (for example `C:\Larp`).
+2. Put your game dump in a folder (for example `I:\GTA6\ROGUE`).
+3. Run `configure.cmd` once and point it to that folder.
+4. Run `series-x.cmd` (4K) or `series-s.cmd` (1080p).
+5. Optional: tune F10. The package starts at 60 fps, stream budget 6000 MB,
+   borderless output, controller prompts and no mouse on the map.
 
-The source is this repository (GPL-3.0-or-later). The release is the compiled
-runtime; game assets never ship.
+The first start builds the shader cache. It can take 30-60 minutes; let it
+finish once. Later starts reuse the cache.
 
-GPL-3.0-or-later. Credits: VIctory (Marvisak), Darner, and larp
-(gamingwithhomie).
+## What is in this build
 
-The v3 guard/write-watch work is **not** part of this base: larp's heapfeed /
-sparse / texheap memory model is different, and the >64-view alias crash is a
-v3-only path. The delta here is the harness, not a second memory backend.
+- **Upstream v1.2.4-amd base** (`15c6efc`): the AMD/water/transmission and
+  12-byte null-view fixes from upstream, including correct underwater
+  rendering and 0 dropped pipelines per frame on the matched baseline.
+- **Background pipeline cap** (`crates/larp-gpu/src/pipeline/make.rs`): at most
+  8 background pipelines start per frame during play (default; `0` uncapped
+  through `LARP_PIPELINES_PER_FRAME`). Draw-requested pipelines always bypass
+  the cap, the menu prewarm is uncapped, and a 100 ms frame gap reopens it so
+  long loads still drain. This is the hitch-reduction change; it is not an fps
+  guarantee.
+- **Save-free Quit**: the menu's Quit row needs two presses and skips the
+  title's suspend/save routines. It releases input, flushes the layer's
+  pipeline cache (bounded writer wait) and exits. Window close/Alt+F4 keeps
+  the normal 1 s suspend path.
+- **Controller-first defaults**: pad prompts, no mouse on the map, borderless
+  output. Change them in `bin\launch.ps1` or the F10 menu.
 
-## What's been added / fixed
+## Known issues
 
-### Pipeline TDR fix (RX 9060 XT)
-- **make.rs per-frame cap** (`Queue::pop`): limits pipeline creation to N per
-  frame (default 8, configurable via `LARP_PIPELINES_PER_FRAME`) to prevent
-  GPU TDRs during world loading. Uncapped at menu for speed.
-- **Deferred replay (D)**: draws/dispatches with unmade pipelines are recorded
-  and replayed later instead of blocking the title thread. No visual loss
-  (skips if target/bindings can't be proven identical). Opt-in via
-  `LARP_DEFER_REPLAY=1`.
-- **WC (write-combined) heap keep**: `LARP_WC_KEEP=1` skips decommit of freed
-  pages. Opt-in, default off.
+- **Indoor RT/VBuffer lighting is not fixed.** The same six RT warnings as
+  upstream v1.2.4-amd remain; coffee cups/cupboards and some reflections can
+  be lit incorrectly with RT off. This release does not claim to fix them.
+- This is a community test build. Frame pacing and water have been checked on
+  one RX 9060 XT; wider hardware reports are the point of this release.
+- No HDR10, frame-generation or upscaler guarantee is added beyond upstream.
 
-### SSAO (non-RT ambient occlusion)
-- Route A candidate: `CS_ScreenProbes_TemporalResolve` (6 permutations).
-- Interface: light = table 1 / entry 25, depth = table 0 / entry 86.
-- Wrapper design: v3 `raise`/`seen` 12-tap depth crease (GPL, from
-  `victory-gpu/src/shader_sources.rs`), opt-in via `LARP_SHADER_REPLACE`.
-- TDR trigger identified: `PS_OctaOrtho_e9795e82_Wrapped` (reflection probe).
-  Isolation data on private branch `ssao-resolve-data`.
+## Build from source
 
-### Harness
-- `summarize-arm.ps1`: supports v3 and larp log formats, window percentiles,
-  preparing/copies/copy-back breakdown, `-Arm` label, `-Check` (GPU memory).
-- `set-title-settings.ps1`: one-key settings apply/restore with backup.
+The source is this repository (GPL-3.0-or-later). Windows, Rust toolchain from
+`rust-toolchain.toml`:
 
-### 4K experience
-- `series-x` (3840x2160) + FSR balanced + frame gen 2x.
-- Borderless fullscreen (`LARP_DISPLAY_MODE=borderless`).
-- DRED diagnostics (`LARP_D3D12_DRED=1`).
-- See `docs/4k-experience.md` and `templates/`.
+    cargo build --release -p larp
+
+A release should stamp the window/log build name:
+
+    set LARP_BUILD=blackflag v0.3.0
+    cargo build --release -p larp
+
+The binary is `target\release\larp.exe`. Put it beside the launcher's `bin`
+folder and keep the upstream `D3D12`, `fsr` and `shader-replace` folders.
+
+## Credits and licence
+
+GPL-3.0-or-later. larp by gamingwithhomie and contributors; blackflag packaging
+and testing by the community. Upstream: https://github.com/larpcity/larp
+
+Game assets never ship. Do not redistribute the game dump.

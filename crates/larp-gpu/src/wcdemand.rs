@@ -115,16 +115,6 @@ pub fn allocated(allocator: usize, at: usize, len: usize) {
     COUNTS[1].fetch_max(now, Relaxed);
 }
 
-/// Whether the write-combined heap stays committed instead of giving freed
-/// pages back (`LARP_WC_KEEP=1`; off by default). Keeping them matches the
-/// console, where a freed range stays readable, and trades RAM for the page
-/// faults of recommitting; on a PC with memory to spare it can remove most of
-/// the title's write-combined page faults.
-fn keep() -> bool {
-    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| std::env::var("LARP_WC_KEEP").as_deref() == Ok("1"))
-}
-
 /// The allocator object `allocator` is about to free the allocation at
 /// `at`: the pages no live neighbour shares are given back.
 pub fn freeing(allocator: usize, at: usize) {
@@ -143,7 +133,7 @@ pub fn freeing(allocator: usize, at: usize) {
     // with the neighbours that share it: the figure is pages, not bytes
     // asked for, and a page two allocations share was counted by each.
     COUNTS[0].fetch_sub(((at + len).next_multiple_of(PAGE) - (at & !(PAGE - 1))) as u64, Relaxed);
-    if from < to && !keep() {
+    if from < to {
         let started = std::time::Instant::now();
         // SAFETY: whole pages of the heap's reservation that no live
         // allocation reaches; the allocator has not freed the range yet,
