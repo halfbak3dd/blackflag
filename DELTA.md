@@ -1,9 +1,16 @@
 # Delta over larp
 
-Base: upstream larp `v1.2.4-amd` (`15c6efc`), branch `merge-1.2.4`.
+Base: upstream larp `v1.2.4-amd` (`15c6efc`), branch `merge-1.2.4`, plus the
+v0.3.1 reserved-worker fix.
 
 ## Ported
 
+- **One worker reserved for draw requests** during play in
+  `crates/larp-gpu/src/pipeline/make.rs`. Requested pipelines already bypass the
+  background cap, but with four low-preload workers all making background
+  pipelines a first draw waited 1,048 ms (a 1,078 ms present). Worker 0 now
+  takes only requested work in play; every worker still prewarms at the menu.
+  Requested pushes wake all workers. Cache: NONE.
 - **Per-frame background pipeline cap** in
   `crates/larp-gpu/src/pipeline/make.rs`. Default 8 background pops per frame
   in play; `LARP_PIPELINES_PER_FRAME=0` uncaps it. Draw-requested pipelines

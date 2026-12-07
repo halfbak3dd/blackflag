@@ -8,9 +8,9 @@ pipeline creation and a Quit that does not wait on the title's save-on-exit.
 No game files or assets are included. Bring your own copy. Not affiliated with
 or endorsed by the game's developer or publisher.
 
-## Download & install (v0.3.0-full)
+## Download & install (v0.3.1-full)
 
-Release: https://github.com/halfbak3dd/blackflag/releases/tag/v0.3.0-full
+Release: https://github.com/halfbak3dd/blackflag/releases/tag/v0.3.1-full
 
 The release zip is self-contained: you only need your own game dump
 (`game_scarlett_master.exe` + its RPF files). The zip contains the Enhanced
@@ -37,7 +37,10 @@ finish once. Later starts reuse the cache.
   8 background pipelines start per frame during play (default; `0` uncapped
   through `LARP_PIPELINES_PER_FRAME`). Draw-requested pipelines always bypass
   the cap, the menu prewarm is uncapped, and a 100 ms frame gap reopens it so
-  long loads still drain. This is the hitch-reduction change; it is not an fps
+  long loads still drain. One base worker also stays free for draw-requested
+  pipelines during play; this fixes a measured 1,048 ms first-draw wait while
+  all low-preload workers were busy on background makes. All workers still
+  prewarm at the menu. This is the hitch-reduction change; it is not an fps
   guarantee.
 - **Save-free Quit**: the menu's Quit row needs two presses and skips the
   title's suspend/save routines. It releases input, flushes the layer's
@@ -63,7 +66,9 @@ logs, settings and any DRED data, never the game.
 
 - **Indoor RT/VBuffer lighting is not fixed.** The same six RT warnings as
   upstream v1.2.4-amd remain; coffee cups/cupboards and some reflections can
-  be lit incorrectly with RT off. This release does not claim to fix them.
+  be lit incorrectly with RT off. This release does not claim to fix them. In
+  a denser area a seventh program (`caf96a3229145fa6`) also logged the
+  missing-console-structures warning; it is not yet tied to a visible problem.
 - This is a community test build. Frame pacing and water have been checked on
   one RX 9060 XT; wider hardware reports are the point of this release.
 - No HDR10, frame-generation or upscaler guarantee is added beyond upstream.
@@ -77,7 +82,7 @@ The source is this repository (GPL-3.0-or-later). Windows, Rust toolchain from
 
 A release should stamp the window/log build name:
 
-    set LARP_BUILD=blackflag v0.3.0
+    set LARP_BUILD=blackflag v0.3.1
     cargo build --release -p larp
 
 The binary is `target\release\larp.exe`. Put it beside the launcher's `bin`

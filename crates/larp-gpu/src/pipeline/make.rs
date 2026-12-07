@@ -1937,6 +1937,16 @@ impl Queue {
         Some(prev == NOT_QUEUED)
     }
 
+    /// The next requested pipeline for worker `worker`, marked as being made
+    /// by it: no background entry is taken.
+    fn pop_requested(&mut self, worker: usize) -> Option<Arc<Pending>> {
+        let p = std::iter::from_fn(|| self.requested.pop_front())
+            .find(|p| p.queue_state.load(Ordering::Relaxed) == REQUESTED)?;
+        p.queue_state.store(MAKING, Ordering::Relaxed);
+        p.maker.store(worker_id(worker), Ordering::Release);
+        Some(p)
+    }
+
     /// The next pipeline for worker `worker` to make, marked as being made
     /// by it ([`Pending::maker`]) under the queue's lock.
     fn pop(&mut self, worker: usize) -> Option<Arc<Pending>> {
@@ -1954,11 +1964,7 @@ impl Queue {
         now: Instant,
     ) -> Option<Arc<Pending>> {
         // A requested entry can have been claimed by a title thread ([`claim`]).
-        let requested = std::iter::from_fn(|| self.requested.pop_front())
-            .find(|p| p.queue_state.load(Ordering::Relaxed) == REQUESTED);
-        if let Some(p) = requested {
-            p.queue_state.store(MAKING, Ordering::Relaxed);
-            p.maker.store(worker_id(worker), Ordering::Release);
+        if let Some(p) = self.pop_requested(worker) {
             return Some(p);
         }
         if !cap_allows(
@@ -2022,14 +2028,26 @@ fn start(p: &Arc<Pending>, priority: u8) {
             PEAK.fetch_max(waiting, Ordering::Relaxed);
             HOLD_PEAK.fetch_max(waiting, Ordering::Relaxed);
         }
-        AVAILABLE.notify_one();
+        // A request must wake the worker kept free for it, whichever worker
+        // would take a background entry first.
+        if priority == REQUESTED {
+            AVAILABLE.notify_all();
+        } else {
+            AVAILABLE.notify_one();
+        }
     }
 }
 
 fn next(worker: usize) -> Arc<Pending> {
     let mut queue = QUEUE.lock().unwrap_or_else(|e| e.into_inner());
     loop {
-        if let Some(p) = queue.pop(worker) {
+        // During play one base worker stays free for draw-requested pipelines;
+        // at the menu every worker prewarms. Without it a first draw waited
+        // 1,048 ms while all four low-preload workers made background
+        // pipelines (the title showed 1 fps).
+        let reserved = worker == 0 && WORKERS.load(Ordering::Relaxed) > 1 && !holding_input();
+        let popped = if reserved { queue.pop_requested(worker) } else { queue.pop(worker) };
+        if let Some(p) = popped {
             return p;
         }
         let (guard, _) = AVAILABLE
@@ -3326,6 +3344,18 @@ mod tests {
         // 0 and the menu hold are uncapped.
         assert!(cap_allows(0, false, 2, t0, &mut frame, &mut pops, &mut at));
         assert!(cap_allows(8, true, 3, t0, &mut frame, &mut pops, &mut at));
+    }
+
+    #[test]
+    fn a_reserved_worker_takes_only_requested_pipelines() {
+        let mut queue = Queue::new();
+        let background = pending("compute", "background");
+        queue.push(&background, QUEUED);
+        assert!(queue.pop_requested(0).is_none());
+        let asked = pending("compute", "asked");
+        queue.push(&asked, REQUESTED);
+        assert!(Arc::ptr_eq(&queue.pop_requested(0).unwrap(), &asked));
+        assert!(queue.pop_requested(0).is_none());
     }
 
     #[test]
