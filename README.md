@@ -10,6 +10,26 @@ optional SSAO/4K only where larp's own path does not cover.
 No game files or assets are included. Bring your own copy. Not affiliated with
 or endorsed by the game's developer or publisher.
 
+## Download & install (full build)
+
+**Release:** [v0.2.0-full](https://github.com/halfbak3dd/blackflag/releases/tag/v0.2.0-full)
+
+The release zip is self-contained: **you only need your own game dump**
+(`game_scarlett_master.exe` + RPF files). Everything else — the Enhanced
+`larp.exe`, D3D12/DLSS/FSR loaders, shader replacements, launchers, harness,
+and docs — is in the zip.
+
+1. Download `blackflag-full.zip` from the release and extract it (e.g.
+   `C:\Larp`).
+2. Put your game dump in a folder (e.g. `I:\GTA6\ROGUE`).
+3. Run `configure.cmd`, point it to that folder.
+4. (Optional) copy `settings-recommended.ini` over
+   `data\<titleid>\settings.ini` for the RX 9060 XT 16 GB tuning.
+5. Run `series-x.cmd` (4K) or `series-s.cmd` (1080p).
+
+The source is this repository (GPL-3.0-or-later). The release is the compiled
+runtime; game assets never ship.
+
 GPL-3.0-or-later. Credits: VIctory (Marvisak), Darner, and larp
 (gamingwithhomie).
 
