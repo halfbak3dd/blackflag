@@ -1654,8 +1654,24 @@ fn progress() {
         let mut shown: Option<(u64, u64, bool)> = None;
         let mut last_commit_sample = Instant::now();
         let mut commit_warning_active = false;
+        let mut last_cap_report = Instant::now();
         loop {
             std::thread::sleep(Duration::from_millis(250));
+            if last_cap_report.elapsed() >= Duration::from_secs(1) {
+                last_cap_report = Instant::now();
+                if tracing::enabled!(tracing::Level::DEBUG) {
+                    let (frame, pops, waits, frame_resets, stall_resets, holding) = cap_report();
+                    tracing::debug!(
+                        cap_frame = frame,
+                        cap_pops = pops,
+                        cap_waits = waits,
+                        cap_resets_frame = frame_resets,
+                        cap_resets_stall = stall_resets,
+                        holding,
+                        "pipeline cap: frame/pops, denied waits, and what reset the count"
+                    );
+                }
+            }
             if (keep_graphics_pipelines() || keep_drawn_pipelines_enabled())
                 && last_commit_sample.elapsed() >= COMMIT_SAMPLE_INTERVAL
             {
@@ -1880,10 +1896,17 @@ fn cap_allows(
         *cap_at = Some(now);
         return true;
     }
-    if *cap_frame != frame || cap_at.is_none_or(|at| now.saturating_duration_since(at) >= CAP_STALL) {
+    let new_frame = *cap_frame != frame;
+    let stalled = cap_at.is_none_or(|at| now.saturating_duration_since(at) >= CAP_STALL);
+    if new_frame || stalled {
         *cap_frame = frame;
         *cap_pops = 0;
         *cap_at = Some(now);
+        if new_frame {
+            CAP_FRAME_RESETS.fetch_add(1, Ordering::Relaxed);
+        } else {
+            CAP_STALL_RESETS.fetch_add(1, Ordering::Relaxed);
+        }
     }
     *cap_pops < cap
 }
@@ -1976,6 +1999,9 @@ impl Queue {
             &mut self.cap_pops,
             &mut self.cap_at,
         ) {
+            if !self.compute_queued.is_empty() || !self.queued.is_empty() {
+                CAP_WAITS.fetch_add(1, Ordering::Relaxed);
+            }
             CAP_BLOCKED.store(true, Ordering::Relaxed);
             return None;
         }
@@ -1998,6 +2024,23 @@ static QUEUE: Mutex<Queue> = Mutex::new(Queue::new());
 static AVAILABLE: Condvar = Condvar::new();
 /// A worker was held back by the per-frame cap: the next frame must wake it.
 static CAP_BLOCKED: AtomicBool = AtomicBool::new(false);
+/// Cap diagnostics: denied pops with work queued, and what reset the count.
+static CAP_WAITS: AtomicU64 = AtomicU64::new(0);
+static CAP_FRAME_RESETS: AtomicU64 = AtomicU64::new(0);
+static CAP_STALL_RESETS: AtomicU64 = AtomicU64::new(0);
+
+/// The cap's current state and counters for the once-a-second debug line.
+fn cap_report() -> (u64, u32, u64, u64, u64, bool) {
+    let queue = QUEUE.lock().unwrap_or_else(|e| e.into_inner());
+    (
+        queue.cap_frame,
+        queue.cap_pops,
+        CAP_WAITS.load(Ordering::Relaxed),
+        CAP_FRAME_RESETS.load(Ordering::Relaxed),
+        CAP_STALL_RESETS.load(Ordering::Relaxed),
+        holding_input(),
+    )
+}
 
 /// Wakes waiting workers when the per-frame cap held any back: called when a
 /// frame begins, so the next frame's background pops start.

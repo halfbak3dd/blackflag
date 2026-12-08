@@ -8,9 +8,9 @@ pipeline creation and a Quit that does not wait on the title's save-on-exit.
 No game files or assets are included. Bring your own copy. Not affiliated with
 or endorsed by the game's developer or publisher.
 
-## Download & install (v0.3.1-full)
+## Download & install (v0.3.2-full)
 
-Release: https://github.com/halfbak3dd/blackflag/releases/tag/v0.3.1-full
+Release: https://github.com/halfbak3dd/blackflag/releases/tag/v0.3.2-full
 
 The release zip is self-contained: you only need your own game dump
 (`game_scarlett_master.exe` + its RPF files). The zip contains the Enhanced
@@ -42,12 +42,20 @@ finish once. Later starts reuse the cache.
   all low-preload workers were busy on background makes. All workers still
   prewarm at the menu. This is the hitch-reduction change; it is not an fps
   guarantee.
+- **Streamed zlib fix** (`crates/larp-hle/src/modules/dstorage.rs`): blocks
+  that inflate to exactly their destination size no longer fail with
+  `0x8007000d`. That failure caused a measured 1.05 s stall and a climbing
+  mip-handle warning on the official control.
+- **Cap diagnostics**: once a second at debug, the layer logs cap frame/pops,
+  denied background pops, and frame/stall resets for stutter runs.
 - **Save-free Quit**: the menu's Quit row needs two presses and skips the
   title's suspend/save routines. It releases input, flushes the layer's
   pipeline cache (bounded writer wait) and exits. Window close/Alt+F4 keeps
   the normal 1 s suspend path.
 - **Controller-first defaults**: pad prompts, no mouse on the map, borderless
-  output. Change them in `bin\launch.ps1` or the F10 menu.
+  output. The release bundles SDL3.dll so DualShock 4/DualSense pads are seen
+  by SDL when XInput cannot see them; connect the pad before launching so the
+  prompt style is chosen for it. Change settings in `bin\launch.ps1` or F10.
 
 ## Reporting problems
 
@@ -82,7 +90,7 @@ The source is this repository (GPL-3.0-or-later). Windows, Rust toolchain from
 
 A release should stamp the window/log build name:
 
-    set LARP_BUILD=blackflag v0.3.1
+    set LARP_BUILD=blackflag v0.3.2
     cargo build --release -p larp
 
 The binary is `target\release\larp.exe`. Put it beside the launcher's `bin`

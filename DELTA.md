@@ -1,9 +1,17 @@
 # Delta over larp
 
 Base: upstream larp `v1.2.4-amd` (`15c6efc`), branch `merge-1.2.4`, plus the
-v0.3.1 reserved-worker fix.
+v0.3.1 reserved-worker fix and the v0.3.2 dstorage fix.
 
 ## Ported
+
+- **Streamed zlib full-buffer fix** in
+  `crates/larp-hle/src/modules/dstorage.rs`: valid blocks that inflate to
+  exactly their destination size no longer fail with `0x8007000d`. This was a
+  1.05 s stall and mip-handle climb on the official control, with two
+  deterministic TTPF blocks. Regression test included.
+- **Cap diagnostics**: once a second at debug, `cap_frame`/`cap_pops`, denied
+  background pops, and frame/`CAP_STALL` reset counts. Diagnostic only.
 
 - **One worker reserved for draw requests** during play in
   `crates/larp-gpu/src/pipeline/make.rs`. Requested pipelines already bypass the
